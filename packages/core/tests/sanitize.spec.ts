@@ -18,7 +18,7 @@ describe('sanitizeEnrichedCandle', () => {
 		);
 	});
 
-	it('clamps levels and records dropped count', () => {
+	it('merges overflow levels to a coarser step instead of dropping', () => {
 		const levels = Array.from({ length: MAX_LEVELS_PER_BAR + 10 }, (_, i) => ({
 			price: i,
 			values: { a: 1 },
@@ -27,14 +27,29 @@ describe('sanitizeEnrichedCandle', () => {
 			{
 				time: 1 as never,
 				open: 1,
-				high: 2,
+				high: MAX_LEVELS_PER_BAR + 10,
 				low: 0,
 				close: 1,
 				levels,
 			} as EnrichedCandle<unknown>
 		);
-		assert.equal(r.candle.levels.length, MAX_LEVELS_PER_BAR);
-		assert.ok(r.droppedLevels > 0);
+		assert.ok(r.candle.levels.length <= MAX_LEVELS_PER_BAR);
+		assert.ok(r.mergedLevels > 0);
+		assert.ok(r.issues.some(i => i.code === 'LEVELS_MERGED_TO_STEP'));
+	});
+
+	it('repairs OHLC range that does not cover the body', () => {
+		const r = sanitizeEnrichedCandle({
+			time: 1 as never,
+			open: 10,
+			high: 9,
+			low: 8,
+			close: 7,
+			levels: [],
+		} as EnrichedCandle<unknown>);
+		assert.equal(r.candle.high, 10);
+		assert.equal(r.candle.low, 7);
+		assert.ok(r.issues.some(i => i.code === 'OHLC_RANGE_REPAIRED'));
 	});
 
 	it('drops non-finite cell values with warning', () => {

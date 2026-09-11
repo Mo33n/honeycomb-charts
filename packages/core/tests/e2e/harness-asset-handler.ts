@@ -29,8 +29,16 @@ function safeResolvedPath(rootAbs: string, relativeUrlPath: string): string | nu
 	return full;
 }
 
+export function resolveLightweightChartsDevBundle(pkgRoot: string, repoRoot: string): string {
+	const fromPkg = path.join(pkgRoot, 'node_modules', 'lightweight-charts', 'dist', 'lightweight-charts.development.mjs');
+	if (fs.existsSync(fromPkg)) {
+		return fromPkg;
+	}
+	return path.join(repoRoot, 'dist', 'lightweight-charts.development.mjs');
+}
+
 export function assertHarnessAssetsExist(paths: HarnessAssetPaths): void {
-	const lwc = path.join(paths.repoRoot, 'dist', 'lightweight-charts.development.mjs');
+	const lwc = resolveLightweightChartsDevBundle(paths.pkgRoot, paths.repoRoot);
 	const hcIndex = path.join(paths.pkgRoot, 'dist', 'index.js');
 	const fcIndex = path.join(paths.pkgRoot, 'node_modules', 'fancy-canvas', 'index.mjs');
 	for (const [label, p] of [
@@ -107,7 +115,7 @@ function trySendFileUnderRoot(res: http.ServerResponse, rootAbs: string, urlPref
 }
 
 export function createHarnessAssetListener(paths: HarnessAssetPaths): http.RequestListener {
-	const lwcPath = path.join(paths.repoRoot, 'dist', 'lightweight-charts.development.mjs');
+	const lwcPath = resolveLightweightChartsDevBundle(paths.pkgRoot, paths.repoRoot);
 	const fancyRoot = path.resolve(paths.pkgRoot, 'node_modules', 'fancy-canvas');
 	const hcDist = path.resolve(paths.pkgRoot, 'dist');
 

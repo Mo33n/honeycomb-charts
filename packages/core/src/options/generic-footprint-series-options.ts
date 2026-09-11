@@ -8,6 +8,7 @@ import {
 	validateGenericFootprintColumnOverlays,
 	validateGenericFootprintSlots,
 } from '../generic-footprint/model.js';
+import type { LodTierPolicy } from '../render/lod-tier.js';
 
 export type { GenericCellOverlay, GenericFootprintSlot, GenericFootprintTheme } from '../generic-footprint/model.js';
 export {
@@ -81,6 +82,15 @@ export interface GenericFootprintStyleExtension {
 	readonly columnOverlays?: readonly (readonly GenericCellOverlay[])[];
 	/** When false, the mini OHLC strip is omitted (P2-B lane visibility). Default true. */
 	readonly candleLaneVisible: boolean;
+	/**
+	 * Instrument tick size. When set (or when a bar carries `priceStep`), row bands are one tick tall
+	 * and the price grid follows tick multiples (ADR-008). `undefined` keeps midpoint geometry / pixel grid.
+	 */
+	readonly tickSize?: number;
+	/** Zoom LOD tiers (candle / compact / full). See `render/lod-tier.ts`. */
+	readonly lodTiers?: Partial<LodTierPolicy>;
+	/** Text drawn for a `number` / `ratio` cell whose metric is absent. Default `''` (nothing). */
+	readonly missingValuePlaceholder: string;
 }
 
 export type GenericFootprintSeriesOptions = CustomSeriesOptions & GenericFootprintStyleExtension;
@@ -107,6 +117,7 @@ export const genericFootprintStyleDefaults: GenericFootprintStyleExtension = {
 	lodHideRatioMinSlotAreaPx: 0,
 	lodHideNumberMinSlotAreaPx: 0,
 	candleLaneVisible: true,
+	missingValuePlaceholder: '',
 };
 
 export const defaultGenericFootprintSeriesOptions: GenericFootprintSeriesOptions = {

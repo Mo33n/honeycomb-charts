@@ -16,7 +16,7 @@ import pixelmatch from 'pixelmatch';
 import { PNG } from 'pngjs';
 import puppeteer, { type Page } from 'puppeteer';
 
-import { assertHarnessAssetsExist, createHarnessAssetListener } from '../e2e/harness-asset-handler.js';
+import { assertHarnessAssetsExist, createHarnessAssetListener, resolveLightweightChartsDevBundle } from '../e2e/harness-asset-handler.js';
 
 const graphicsDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(graphicsDir, '..', '..');
@@ -113,10 +113,10 @@ async function runOneScenario(
 }
 
 async function main(): Promise<void> {
-	const lwcPath = path.join(repoRoot, 'dist', 'lightweight-charts.development.mjs');
+	const lwcPath = resolveLightweightChartsDevBundle(pkgRoot, repoRoot);
 	const hcIndex = path.join(pkgRoot, 'dist', 'index.js');
 	if (!fs.existsSync(lwcPath) || !fs.existsSync(hcIndex)) {
-		throw new Error('Missing dist bundles. Run root `npm run build` and `packages/core` `npm run build`.');
+		throw new Error('Missing dist bundles. Run `packages/core` `npm run build` (LWC comes from node_modules).');
 	}
 	fs.mkdirSync(baselinesDir, { recursive: true });
 

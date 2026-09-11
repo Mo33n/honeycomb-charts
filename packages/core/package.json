@@ -1,6 +1,6 @@
 {
 	"name": "@mo33n/honeycomb-charts",
-	"version": "0.1.4",
+	"version": "0.1.5",
 	"description": "Honeycomb runtime library for footprint and generic footprint rendering on Lightweight Charts.",
 	"license": "Apache-2.0",
 	"type": "module",
@@ -17,9 +17,11 @@
 			"import": "./dist/index.js"
 		},
 		"./chart-binding": {
+			"types": "./vendor/lib/chart-binding.d.ts",
 			"import": "./vendor/lib/chart-binding.mjs"
 		},
 		"./mutation-scheduler": {
+			"types": "./vendor/lib/mutation-scheduler.d.ts",
 			"import": "./vendor/lib/mutation-scheduler.mjs"
 		},
 		"./data-mapping": {
@@ -58,7 +60,7 @@
 	"scripts": {
 		"build": "tsc -p tsconfig.build.json",
 		"clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-		"lint": "eslint --format=unix \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\" \"examples/**/*.ts\"",
+		"lint": "eslint \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\"",
 		"test": "node --import tsx/esm --test \"tests/**/*.spec.ts\"",
 		"perf": "node --import tsx/esm ./scripts/footprint-bench.ts",
 		"test:e2e": "node --import tsx/esm ./tests/e2e/run-footprint-e2e.ts",
@@ -91,6 +93,8 @@
 	},
 	"devDependencies": {
 		"@types/pixelmatch": "5.2.6",
+		"@types/pngjs": "^6.0.5",
+		"eslint": "^9.16.0",
 		"lightweight-charts": "^5.0.0",
 		"pixelmatch": "7.1.0",
 		"pngjs": "7.0.0",

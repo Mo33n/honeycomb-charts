@@ -34,6 +34,18 @@ describe('buildRowVerticalBands', () => {
 		assert.equal(bands.length, 2);
 	});
 
+	it('uses tick-sized bands that leave gaps when prices are sparse', () => {
+		const bands = buildRowVerticalBands(
+			candle({ high: 110, low: 90, levels: [{ price: 100, values: { v: 1 } }] }),
+			[{ price: 100, values: { v: 1 } }],
+			p => p,
+			2
+		);
+		assert.equal(bands.length, 1);
+		assert.equal(bands[0]!.topPx, 99);
+		assert.equal(bands[0]!.bottomPx, 101);
+	});
+
 	it('completes quickly for 256 rows (smoke)', () => {
 		const levels = Array.from({ length: 256 }, (_, i) => ({
 			price: 98 + i * (6 / 255),

@@ -6,7 +6,6 @@
  *
  * Run: `npm run test:memleak` from `packages/core` after `npm run build` at repo root + package.
  */
-import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';

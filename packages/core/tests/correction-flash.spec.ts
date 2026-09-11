@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { describe, it, afterEach } from 'node:test';
 
 import type { CanvasRenderingTarget2D } from 'fancy-canvas';
-import type { BitmapCoordinatesRenderingScope } from 'fancy-canvas';
+import type { BitmapCoordinatesRenderingScope, Size } from 'fancy-canvas';
 import type { PaneRendererCustomData, PriceToCoordinateConverter, UTCTimestamp } from 'lightweight-charts';
 
 import { defaultHoneycombSeriesOptions } from '../src/options/footprint-series-options.js';
@@ -47,8 +47,8 @@ function mockCanvasTarget(ctx: CanvasRenderingContext2D): CanvasRenderingTarget2
 		useBitmapCoordinateSpace<T>(f: (scope: BitmapCoordinatesRenderingScope) => T): T {
 			const scope: BitmapCoordinatesRenderingScope = {
 				context: ctx,
-				mediaSize: { width: 640, height: 400 },
-				bitmapSize: { width: 640, height: 400 },
+				mediaSize: { width: 640, height: 400 } as Size,
+				bitmapSize: { width: 640, height: 400 } as Size,
 				horizontalPixelRatio: 1,
 				verticalPixelRatio: 1,
 			};
@@ -74,7 +74,7 @@ function mockCtx(): CanvasRenderingContext2D {
 	} as unknown as CanvasRenderingContext2D;
 }
 
-const priceToCoord: PriceToCoordinateConverter = (p: number) => 350 - p * 2.2;
+const priceToCoord: PriceToCoordinateConverter = (p: number) => (350 - p * 2.2) as ReturnType<PriceToCoordinateConverter>;
 
 const baseOpts: HoneycombSeriesOptions = {
 	...defaultHoneycombSeriesOptions,

@@ -2,36 +2,61 @@ export interface FormatNumberCellOptions {
 	readonly maxChars: number;
 }
 
-function abbreviateMagnitude(n: number): string {
+function trimFixed(v: number, digits: number): string {
+	const s = v.toFixed(digits);
+	return digits > 0 ? s.replace(/\.?0+$/, '') : s;
+}
+
+function abbreviateMagnitude(n: number, digits: number): string {
 	const sign = n < 0 ? '-' : '';
 	const v = Math.abs(n);
 	if (v >= 1e12) {
-		return `${sign}${(v / 1e12).toFixed(1)}T`;
+		return `${sign}${trimFixed(v / 1e12, digits)}T`;
 	}
 	if (v >= 1e9) {
-		return `${sign}${(v / 1e9).toFixed(1)}B`;
+		return `${sign}${trimFixed(v / 1e9, digits)}B`;
 	}
 	if (v >= 1e6) {
-		return `${sign}${(v / 1e6).toFixed(1)}M`;
+		return `${sign}${trimFixed(v / 1e6, digits)}M`;
 	}
 	if (v >= 1e3) {
-		return `${sign}${(v / 1e3).toFixed(1)}K`;
+		return `${sign}${trimFixed(v / 1e3, digits)}K`;
 	}
-	return `${sign}${v.toFixed(0)}`;
+	return `${sign}${trimFixed(v, digits)}`;
 }
 
-/** PRD C9 — abbreviate / ellipsis when text overflows cell width. */
-export function formatNumberCellText(value: number, options: FormatNumberCellOptions): string {
+/**
+ * Ordered, shortest-last candidate strings for a numeric cell. Consumers pick the first that fits
+ * (by character budget — {@link formatNumberCellText} — or by measured pixel width — `fitNumberText`).
+ */
+export function numberCellTextCandidates(value: number): readonly string[] {
 	const raw = Number.isInteger(value) ? String(value) : String(Math.round(value * 1000) / 1000);
-	if (raw.length <= options.maxChars) {
-		return raw;
+	const out = [raw];
+	const push = (s: string): void => {
+		if (out[out.length - 1] !== s) {
+			out.push(s);
+		}
+	};
+	if (!Number.isInteger(value)) {
+		push(trimFixed(value, 1));
+		push(trimFixed(value, 0));
 	}
-	const abbr = abbreviateMagnitude(value);
-	if (abbr.length <= options.maxChars) {
-		return abbr;
+	push(abbreviateMagnitude(value, 1));
+	push(abbreviateMagnitude(value, 0));
+	return out;
+}
+
+/** PRD C9 — abbreviate / ellipsis when text overflows a character budget. */
+export function formatNumberCellText(value: number, options: FormatNumberCellOptions): string {
+	const candidates = numberCellTextCandidates(value);
+	for (const c of candidates) {
+		if (c.length <= options.maxChars) {
+			return c;
+		}
 	}
 	if (options.maxChars <= 1) {
 		return '…';
 	}
-	return `${abbr.slice(0, Math.max(0, options.maxChars - 1))}…`;
+	const shortest = candidates[candidates.length - 1]!;
+	return `${shortest.slice(0, Math.max(0, options.maxChars - 1))}…`;
 }

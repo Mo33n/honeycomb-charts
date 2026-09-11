@@ -26,6 +26,9 @@ function isDevWarn(): boolean {
 	return typeof process !== 'undefined' && process.env['NODE_ENV'] !== 'production';
 }
 
+let warnedColumnClamp = false;
+let warnedWidthOverflow = false;
+
 function collectVisible(left: readonly FootprintColumnDef[], right: readonly FootprintColumnDef[]): VisibleColumn[] {
 	const out: VisibleColumn[] = [];
 	for (let i = 0; i < left.length; i++) {
@@ -58,7 +61,8 @@ export function computeSegmentColumnWidths(input: SegmentWidthInput): SegmentWid
 	let working = visible;
 	if (working.length > MAX_VISIBLE_COLUMNS) {
 		clampedColumnCount = working.length - MAX_VISIBLE_COLUMNS;
-		if (isDevWarn()) {
+		if (isDevWarn() && !warnedColumnClamp) {
+			warnedColumnClamp = true;
 			// eslint-disable-next-line no-console -- intentional dev-only perf guard (RFC §16.11 Q20)
 			console.warn(`[honeycomb-charts] Visible footprint columns clamped from ${working.length} to ${MAX_VISIBLE_COLUMNS}`);
 		}
@@ -94,7 +98,8 @@ export function computeSegmentColumnWidths(input: SegmentWidthInput): SegmentWid
 	const rightWidths = input.rightColumns.map((c, idx) => (c.visible ? (widthsByKey.get(`R:${idx}`) ?? 0) : 0));
 
 	const sum = [...leftWidths, ...rightWidths].reduce((a, b) => a + b, 0);
-	if (sum > slot && isDevWarn()) {
+	if (sum > slot && isDevWarn() && !warnedWidthOverflow) {
+		warnedWidthOverflow = true;
 		// eslint-disable-next-line no-console
 		console.warn('[honeycomb-charts] Column width sum exceeds slot; check weights and slot width');
 	}

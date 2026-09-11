@@ -16,11 +16,22 @@ import type { GenericCellOverlay } from '../generic-footprint/model.js';
 import type { HoneycombSeriesOptions, FootprintColumnDef } from '../options/footprint-series-options.js';
 import { buildFootprintObjectId } from '../interaction/hit-id-codec.js';
 import type { EnrichedCandle } from '../schema/types.js';
-import { maxAbsBarMetricsVisibleWindow, normalizedBarValue } from './bar-metric-scale.js';
-import { formatNumberCellText } from './format-cell-text.js';
+import { maxAbsBarMetricsVisibleWindow } from './bar-metric-scale.js';
+import { BarDerivedCache, type BarDerived } from './bar-derived.js';
+import { HitIndex, type HitCellEntry } from './hit-index.js';
+import { resolveLodTier, resolveLodTierPolicy, type LodTier } from './lod-tier.js';
+import { fitNumberText, fitText } from './text-fit.js';
 import { TextMeasureCache } from './text-measure-cache.js';
 import { resolveColumnStyleForCell } from '../rules/column-color-rules.js';
 import { shouldDrawFootprintNumberGlyph } from './lod-number-glyph.js';
+
+/**
+ * Immediate-mode renderer for {@link HoneycombSeries} (ADR-007).
+ *
+ * LWC clears the pane canvas before every paint, so this renderer redraws every visible bar on every
+ * `draw()`. Per-bar derived data (sorted levels, per-metric maxima) is memoised by candle identity in
+ * {@link BarDerivedCache}; nothing else is cached across paints.
+ */
 
 /** @internal HC2-020 unit tests — override `Date.now()` for deterministic flash decay. */
 let footprintCorrectionFlashClockMs: number | null = null;
@@ -41,7 +52,9 @@ function footprintMotionFlashAllowed(): boolean {
 }
 
 const CORRECTION_FLASH_DURATION_MS = 300;
+const NORMALIZE_EPS = 1e-9;
 
+/** @deprecated Hit cells now live in {@link HitIndex}; kept for public API compatibility. */
 export interface FootprintHitCell {
 	readonly x1: number;
 	readonly y1: number;
@@ -75,107 +88,6 @@ function clampFont(px: number, minPx: number, maxPx: number): number {
 	return Math.max(minPx, Math.min(maxPx, px));
 }
 
-/** Max `|v|` per metric id across all price rows in one bar (for histogram normalization). */
-function maxAbsPerMetricAcrossLevels(
-	levels: readonly { readonly values: Readonly<Record<string, number>> }[]
-): ReadonlyMap<string, number> {
-	const acc = new Map<string, number>();
-	for (const row of levels) {
-		for (const [k, v] of Object.entries(row.values)) {
-			if (typeof v !== 'number' || !Number.isFinite(v)) {
-				continue;
-			}
-			const a = Math.abs(v);
-			const prev = acc.get(k) ?? 0;
-			if (a > prev) {
-				acc.set(k, a);
-			}
-		}
-	}
-	return acc;
-}
-
-/** Stable digest of footprint-relevant candle fields (HC1-012 per-bar skip when `barMetricScope === 'perBar'`). */
-function barFootprintFingerprint(d: EnrichedCandle<Time>, options: HoneycombSeriesOptions): string {
-	const parts: string[] = [
-		String(d.revision ?? ''),
-		String(d.open),
-		String(d.high),
-		String(d.low),
-		String(d.close),
-	];
-		for (const row of d.levels) {
-		parts.push(`@${String(row.price)}`);
-		for (const side of [options.left, options.right]) {
-			for (const col of side.columns) {
-				if (!col.visible) {
-					continue;
-				}
-				const v = row.values[col.metricId];
-				parts.push(
-					`${col.metricId}=${String(v ?? '')}|ph=${String(col.placeholder ?? '')}|st=${JSON.stringify(col.style ?? null)}`
-				);
-			}
-		}
-	}
-	return parts.join(';');
-}
-
-/** Invalidate per-bar skip cache when declarative `colorRules` config changes (HC1-B / HC1-012). */
-function colorRulesLayoutSig(options: HoneycombSeriesOptions): string {
-	const chunks: string[] = [];
-	for (const side of [options.left, options.right]) {
-		for (const col of side.columns) {
-			const rules = col.colorRules;
-			if (rules === undefined || rules.length === 0) {
-				chunks.push(`${col.metricId}:0`);
-				continue;
-			}
-			chunks.push(
-				`${col.metricId}:${String(rules.length)}:${rules
-					.map(r => `${JSON.stringify(r.when)}|${JSON.stringify(r.style)}`)
-					.join('~')}`
-			);
-		}
-	}
-	return chunks.join(';');
-}
-
-function cellOverlaysLayoutSig(options: HoneycombSeriesOptions): string {
-	const chunks: string[] = [];
-	for (const side of [options.left, options.right]) {
-		for (const col of side.columns) {
-			const ovs = col.cellOverlays;
-			if (ovs === undefined || ovs.length === 0) {
-				chunks.push(`${col.metricId}:0`);
-				continue;
-			}
-			chunks.push(
-				`${col.metricId}:${String(ovs.length)}:${ovs
-					.map(
-						(o: GenericCellOverlay) =>
-							`${o.id}|${o.kind}|${o.fill}|${String(o.opacity ?? '')}|${String(o.zOrder ?? '')}`
-					)
-					.join('~')}`
-			);
-		}
-	}
-	return chunks.join(';');
-}
-
-function candleStyleLayoutSig(options: HoneycombSeriesOptions): string {
-	const cs = options.candleStyle;
-	return [
-		cs.wickColor,
-		cs.bullWickColor ?? '',
-		cs.bearWickColor ?? '',
-		cs.bullBodyFill,
-		cs.bearBodyFill,
-		cs.bullBodyBorder,
-		cs.bearBodyBorder,
-	].join('|');
-}
-
 function barAlignX(
 	t: number,
 	innerLeftB: number,
@@ -199,18 +111,37 @@ function barAlignX(
 	return t >= 0 ? innerLeftB : innerRightB - barWidthB;
 }
 
-function drawFootprintCellBandOverlays(
+/** Per-column-definition precomputation, memoised by column object identity. */
+interface PreparedColumn {
+	/** `cellOverlays` sorted by zOrder (stable), empty when none. */
+	readonly overlays: readonly GenericCellOverlay[];
+	readonly topOverlayId: string;
+}
+
+const preparedColumns = new WeakMap<FootprintColumnDef, PreparedColumn>();
+
+function prepareColumn(col: FootprintColumnDef): PreparedColumn {
+	let p = preparedColumns.get(col);
+	if (p === undefined) {
+		const ovs = col.cellOverlays;
+		const overlays = ovs === undefined || ovs.length === 0
+			? []
+			: [...ovs].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
+		p = { overlays, topOverlayId: overlays.length === 0 ? '__cell__' : overlays[overlays.length - 1]!.id };
+		preparedColumns.set(col, p);
+	}
+	return p;
+}
+
+function drawCellBandOverlays(
 	ctx: CanvasRenderingContext2D,
-	hpr: number,
-	vpr: number,
 	overlays: readonly GenericCellOverlay[],
-	colLeft: number,
-	colRight: number,
-	cellTop: number,
-	cellBottom: number
+	x1b: number,
+	y1b: number,
+	wB: number,
+	hB: number
 ): void {
-	const sorted = [...overlays].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
-	for (const ov of sorted) {
+	for (const ov of overlays) {
 		if (ov.kind !== 'cellBand') {
 			continue;
 		}
@@ -218,24 +149,12 @@ function drawFootprintCellBandOverlays(
 		if (alpha <= 0) {
 			continue;
 		}
-		ctx.save();
+		const prevAlpha = ctx.globalAlpha;
 		ctx.globalAlpha = alpha;
 		ctx.fillStyle = ov.fill;
-		const x1b = Math.round(colLeft * hpr);
-		const x2b = Math.round(colRight * hpr);
-		const y1b = Math.round(cellTop * vpr);
-		const y2b = Math.round(cellBottom * vpr);
-		ctx.fillRect(x1b, y1b, Math.max(1, x2b - x1b), Math.max(1, y2b - y1b));
-		ctx.restore();
+		ctx.fillRect(x1b, y1b, wB, hB);
+		ctx.globalAlpha = prevAlpha;
 	}
-}
-
-function topFootprintOverlayId(overlays: readonly GenericCellOverlay[] | undefined): string {
-	if (overlays === undefined || overlays.length === 0) {
-		return '__cell__';
-	}
-	const sorted = [...overlays].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
-	return sorted[sorted.length - 1]?.id ?? '__cell__';
 }
 
 function columnDefForSlot(options: HoneycombSeriesOptions, slot: FootprintColumnCssSlot): FootprintColumnDef {
@@ -251,31 +170,31 @@ interface FootprintBarPaintContext {
 	readonly scope: BitmapCoordinatesRenderingScope;
 	readonly bar: NonNullable<PaneRendererCustomData<Time, EnrichedCandle<Time>>['bars'][number]>;
 	readonly d: EnrichedCandle<Time>;
+	readonly derived: BarDerived;
 	readonly options: HoneycombSeriesOptions;
 	readonly slotCss: number;
 	readonly slotBitmap: number;
-	readonly skipDraw: boolean;
 	readonly windowMax: ReadonlyMap<string, number> | null;
 	readonly priceToCoord: PriceToCoordinateConverter;
+	readonly priceStep: number | undefined;
 }
 
 export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 	private _data: PaneRendererCustomData<Time, EnrichedCandle<Time>> | null = null;
 	private _options: HoneycombSeriesOptions | null = null;
-	private _hitCells: FootprintHitCell[] = [];
+	private readonly _hits = new HitIndex();
 	private readonly _textMeasure = new TextMeasureCache();
-	/** Cleared when viewport / spacing signature changes (HC1-012). */
-	private readonly _barFpByCandleTime = new Map<unknown, string>();
-	private _cachedSpacingSig: string | null = null;
+	private readonly _derived = new BarDerivedCache();
 	private readonly _lastRevisionForFlash = new Map<unknown, number>();
 	private readonly _flashStartMsByTime = new Map<unknown, number>();
+	/** Evaluated once per `update()` — `matchMedia` is not free and must not run per bar. */
+	private _flashAllowed = true;
 
-	/** Drop per-bar layout skip cache (e.g. series teardown). */
+	/** Drop all per-series transient state (series teardown). */
 	public clearPerBarLayoutCache(): void {
-		this._barFpByCandleTime.clear();
-		this._cachedSpacingSig = null;
 		this._lastRevisionForFlash.clear();
 		this._flashStartMsByTime.clear();
+		this._hits.clear();
 	}
 
 	/** @internal HC1-012 unit tests — `TextMeasureCache` miss counter (actual `ctx.measureText` calls). */
@@ -297,10 +216,24 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 		return this._correctionFlashAlphaForTime(time, options);
 	}
 
+	/** Whether any correction flash is still decaying (hosts may use this to schedule repaints). */
+	public hasActiveCorrectionFlash(): boolean {
+		if (this._flashStartMsByTime.size === 0) {
+			return false;
+		}
+		const now = footprintCorrectionFlashNowMs();
+		for (const start of this._flashStartMsByTime.values()) {
+			if (now - start < CORRECTION_FLASH_DURATION_MS) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	public update(data: PaneRendererCustomData<Time, EnrichedCandle<Time>>, options: HoneycombSeriesOptions): void {
 		this._data = data;
 		this._options = options;
-		this._hitCells = [];
+		this._flashAllowed = options.correctionFlash === 'subtle' ? footprintMotionFlashAllowed() : false;
 		this._advanceCorrectionFlashOnRevisions();
 	}
 
@@ -321,25 +254,11 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 		priceConverter: PriceToCoordinateConverter
 	): CustomSeriesHitTestResult | null {
 		void priceConverter;
-		let best: { cell: FootprintHitCell; d2: number } | null = null;
-		for (const cell of this._hitCells) {
-			if (x >= cell.x1 && x <= cell.x2 && y >= cell.y1 && y <= cell.y2) {
-				const dx = x - cell.cx;
-				const dy = y - cell.cy;
-				const d2 = dx * dx + dy * dy;
-				if (best === null || d2 < best.d2) {
-					best = { cell, d2 };
-				}
-			}
-		}
-		if (best === null) {
+		const hit = this._hits.hitTest(x, y);
+		if (hit === null) {
 			return null;
 		}
-		return {
-			distance: Math.sqrt(best.d2),
-			objectId: best.cell.objectId,
-			type: 'custom',
-		};
+		return { distance: hit.distance, objectId: hit.objectId, type: 'custom' };
 	}
 
 	private _resolveWindowMax(
@@ -348,6 +267,9 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 		from: number,
 		to: number
 	): ReadonlyMap<string, number> | null {
+		if (options.barMetricScope !== 'perVisibleWindow') {
+			return null;
+		}
 		const barMetricIds = new Set<string>();
 		for (const side of [options.left, options.right]) {
 			for (const col of side.columns) {
@@ -356,27 +278,22 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 				}
 			}
 		}
-		if (options.barMetricScope !== 'perVisibleWindow' || barMetricIds.size === 0) {
+		if (barMetricIds.size === 0) {
 			return null;
 		}
 		const levelLists: EnrichedCandle<Time>['levels'][] = [];
 		for (let j = from; j < to; j++) {
-			const b = data.bars[j];
-			if (b === undefined) {
-				continue;
+			const dd = data.bars[j]?.originalData;
+			if (isEnrichedCandle(dd)) {
+				levelLists.push(dd.levels);
 			}
-			const dd = b.originalData;
-			if (!isEnrichedCandle(dd)) {
-				continue;
-			}
-			levelLists.push(dd.levels);
 		}
 		return maxAbsBarMetricsVisibleWindow(levelLists, barMetricIds);
 	}
 
-	private _renderOneVisibleBar(paint: FootprintBarPaintContext, nextHits: FootprintHitCell[]): void {
-		const { scope, bar, d, options, slotCss, slotBitmap, skipDraw, windowMax, priceToCoord } = paint;
-		const { horizontalPixelRatio, verticalPixelRatio, context: ctx } = scope;
+	private _renderOneVisibleBar(paint: FootprintBarPaintContext): void {
+		const { scope, bar, d, derived, options, slotCss, slotBitmap, windowMax, priceToCoord, priceStep } = paint;
+		const { horizontalPixelRatio: hpr, verticalPixelRatio: vpr, context: ctx } = scope;
 		const centerCssX = bar.x;
 
 		const columnSlots = computeFootprintColumnCssSlots(
@@ -387,181 +304,156 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 			options.right
 		);
 
-		const toCssY = (price: number): number | null => {
-			const c = priceToCoord(price);
-			return c === null ? null : c;
-		};
-		const bands = buildRowVerticalBands(d, d.levels, p => toCssY(p));
+		const bands = buildRowVerticalBands(d, derived.levelsAsc, priceToCoord, priceStep);
 
-		if (!skipDraw && options.candleZOrder === 'behind') {
+		let rowCssPx: number | null = null;
+		if (bands.length > 0) {
+			const first = bands[0]!;
+			const last = bands[bands.length - 1]!;
+			const span = Math.max(first.bottomPx, last.bottomPx) - Math.min(first.topPx, last.topPx);
+			rowCssPx = span / bands.length;
+		}
+		const tier: LodTier = resolveLodTier(slotCss, rowCssPx, resolveLodTierPolicy(options.lodTiers));
+
+		if (options.candleZOrder === 'behind' || tier === 'candle') {
 			this._drawCandleChrome(scope, centerCssX, slotBitmap, d, options, priceToCoord);
 		}
+		if (tier === 'candle') {
+			this._drawCorrectionFlashOverlay(scope, d, options, columnSlots, bands);
+			return;
+		}
 
-		const levelMaxAbs = maxAbsPerMetricAcrossLevels(d.levels);
+		const hitBar = this._hits.beginBar(centerCssX - slotCss * 0.5, centerCssX + slotCss * 0.5);
+		const fontFamily = options.fontFamily;
 
 		for (const slot of columnSlots) {
 			const col = columnDefForSlot(options, slot);
+			const prepared = prepareColumn(col);
 			const colLeft = slot.colLeftCss;
 			const colRight = slot.colRightCss;
+			const x1b = Math.round(colLeft * hpr);
+			const x2b = Math.round(colRight * hpr);
+			const colWB = Math.max(1, x2b - x1b);
+			const pad = 1;
+			const innerLeft = colLeft + pad;
+			const innerRight = colRight - pad;
+			const innerW = Math.max(0, innerRight - innerLeft);
+			const innerLeftB = innerLeft * hpr;
+			const innerRightB = innerRight * hpr;
+			const innerWB = Math.max(0, innerRightB - innerLeftB);
+			const rows: HitCellEntry[] = [];
+
+			// Per-bar histogram denominator for bar-kind columns (hoisted: O(L) per bar, not O(L²)).
+			const barDenom = col.kind === 'bar'
+				? Math.max(
+					NORMALIZE_EPS,
+					options.barMetricScope === 'perBar' ? derived.maxAbs(col.metricId) : (windowMax?.get(col.metricId) ?? 0)
+				)
+				: 0;
 
 			for (const band of bands) {
-				const cellTop = Math.min(band.topPx, band.bottomPx);
-				const cellBottom = Math.max(band.topPx, band.bottomPx);
+				const cellTop = band.topPx;
+				const cellBottom = band.bottomPx;
 				const cellH = cellBottom - cellTop;
 				if (cellH < options.minCellHeightPx * 0.25) {
 					continue;
 				}
-				const pad = 1;
-				const innerLeft = colLeft + pad;
-				const innerRight = colRight - pad;
-				const innerW = Math.max(0, innerRight - innerLeft);
-				// Size by both row height and slot width, but keep configured readability floor.
-				const widthBoundPx = innerW / 3.3;
-				const fontPx = clampFont(
-					Math.floor(Math.min(cellH * 0.75, widthBoundPx)),
-					options.minFontPx,
-					options.maxFontPx
-				);
-				const hasGlyphWidthBudget = !options.lodOmitNumberGlyphs || innerW >= fontPx * 1.6;
-				const drawNumberGlyph =
-					col.kind !== 'number' ||
-					(
-						hasGlyphWidthBudget &&
-						shouldDrawFootprintNumberGlyph(cellH, options.minFontPx, options.maxFontPx, options.lodOmitNumberGlyphs)
-					);
+				const y1b = Math.round(cellTop * vpr);
+				const y2b = Math.round(cellBottom * vpr);
+				const cellHB = Math.max(1, y2b - y1b);
 
+				ctx.fillStyle = 'rgba(128,128,128,0.08)';
+				ctx.fillRect(x1b, y1b, colWB, cellHB);
+
+				if (prepared.overlays.length > 0) {
+					drawCellBandOverlays(ctx, prepared.overlays, x1b, y1b, colWB, cellHB);
+				}
+
+				const cellStyle = resolveColumnStyleForCell(col, band.row.values);
 				const value = band.row.values[col.metricId];
-				const text = value === undefined
-					? (col.placeholder ?? '')
-					: col.kind === 'number'
-						? formatNumberCellText(value, { maxChars: Math.max(2, Math.floor(innerW / (fontPx * 0.55))) })
-						: '';
 
-				if (!skipDraw) {
-					ctx.font = `${fontPx * verticalPixelRatio}px sans-serif`;
-					const x1b = Math.round(colLeft * horizontalPixelRatio);
-					const x2b = Math.round(colRight * horizontalPixelRatio);
-					const y1b = Math.round(cellTop * verticalPixelRatio);
-					const y2b = Math.round(cellBottom * verticalPixelRatio);
-
-					ctx.fillStyle = 'rgba(128,128,128,0.08)';
-					ctx.fillRect(x1b, y1b, x2b - x1b, y2b - y1b);
-
-					const cellOvs = col.cellOverlays;
-					if (cellOvs !== undefined && cellOvs.length > 0) {
-						drawFootprintCellBandOverlays(
-							ctx,
-							horizontalPixelRatio,
-							verticalPixelRatio,
-							cellOvs,
-							colLeft,
-							colRight,
-							cellTop,
-							cellBottom
-						);
+				if (col.kind === 'number') {
+					const hist = cellStyle.numberHistogram;
+					if (hist !== undefined) {
+						const src = band.row.values[hist.sourceMetricId];
+						const denom = derived.maxAbs(hist.sourceMetricId);
+						if (src !== undefined && denom > 0) {
+							const frac = Math.min(1, Math.abs(src) / denom);
+							const bw = Math.floor(innerWB * frac);
+							const bh = Math.max(1, Math.floor((cellH * 0.5) * vpr));
+							const by = (cellTop + cellH * 0.5) * vpr - bh * 0.5;
+							const bx = hist.direction === 'left' ? innerLeftB : innerRightB - bw;
+							ctx.fillStyle = hist.color;
+							ctx.fillRect(bx, by, bw, bh);
+						}
 					}
-
-					const cellStyle = resolveColumnStyleForCell(col, band.row.values);
-					const innerLeftB = innerLeft * horizontalPixelRatio;
-					const innerRightB = innerRight * horizontalPixelRatio;
-					const innerWB = Math.max(0, innerRightB - innerLeftB);
-
-					if (col.kind === 'number') {
-						const hist = cellStyle.numberHistogram;
-						if (hist !== undefined) {
-							const src = band.row.values[hist.sourceMetricId];
-							const denom = levelMaxAbs.get(hist.sourceMetricId) ?? 0;
-							if (typeof src === 'number' && Number.isFinite(src) && denom > 0) {
-								const frac = Math.min(1, Math.abs(src) / denom);
-								const bw = Math.floor(innerWB * frac);
-								const bh = Math.max(1, Math.floor((cellH * 0.5) * verticalPixelRatio));
-								const by = (cellTop + cellH * 0.5) * verticalPixelRatio - bh * 0.5;
-								const bx =
-									hist.direction === 'left'
-										? innerLeftB
-										: innerRightB - bw;
-								ctx.fillStyle = hist.color;
-								ctx.fillRect(bx, by, bw, bh);
+					if (tier === 'full') {
+						const widthBoundPx = innerW / 3.3;
+						const fontPx = clampFont(
+							Math.floor(Math.min(cellH * 0.75, widthBoundPx)),
+							options.minFontPx,
+							options.maxFontPx
+						);
+						const hasGlyphWidthBudget = !options.lodOmitNumberGlyphs || innerW >= fontPx * 1.6;
+						const drawGlyph =
+							hasGlyphWidthBudget &&
+							shouldDrawFootprintNumberGlyph(cellH, options.minFontPx, options.maxFontPx, options.lodOmitNumberGlyphs);
+						if (drawGlyph) {
+							const fontB = fontPx * vpr;
+							ctx.font = `${fontB}px ${fontFamily}`;
+							const fontKey = `${fontB}|${fontFamily}`;
+							const text = value === undefined
+								? fitText(ctx, this._textMeasure, fontKey, col.placeholder ?? '', innerWB)
+								: fitNumberText(ctx, this._textMeasure, fontKey, value, innerWB);
+							if (text !== '') {
+								ctx.fillStyle = cellStyle.textColor ?? '#d1d4dc';
+								ctx.fillText(text, innerLeftB, (cellTop + cellH * 0.72) * vpr);
 							}
 						}
-						if (drawNumberGlyph) {
-							ctx.fillStyle = cellStyle.textColor ?? '#d1d4dc';
-							const tx = innerLeft * horizontalPixelRatio;
-							const ty = (cellTop + cellH * 0.72) * verticalPixelRatio;
-							this._textMeasure.measure(ctx, `${fontPx}|${text}`, text);
-							ctx.fillText(text, tx, ty);
-						}
-					} else {
-						const t = normalizedBarValue(
-							value,
-							col.metricId,
-							options.barMetricScope,
-							d.levels,
-							windowMax
-						);
-						const barFill = t >= 0
+					}
+				} else if (value !== undefined) {
+					const t = Math.max(-1, Math.min(1, value / barDenom));
+					const bw = Math.floor(innerWB * Math.abs(t));
+					if (bw > 0) {
+						const bh = Math.max(1, Math.floor((cellH * 0.35) * vpr));
+						const bx = barAlignX(t, innerLeftB, innerRightB, bw, options.barAlignMode);
+						const by = (cellTop + cellH * 0.5) * vpr - bh * 0.5;
+						ctx.fillStyle = t >= 0
 							? (cellStyle.barPositiveColor ?? '#26a69a')
 							: (cellStyle.barNegativeColor ?? '#ef5350');
-						const bw = Math.floor(innerW * horizontalPixelRatio * Math.abs(t));
-						const bh = Math.max(1, Math.floor((cellH * 0.35) * verticalPixelRatio));
-						const bx = barAlignX(
-							t,
-							innerLeft * horizontalPixelRatio,
-							innerRight * horizontalPixelRatio,
-							bw,
-							options.barAlignMode
-						);
-						const by = (cellTop + cellH * 0.5) * verticalPixelRatio - bh * 0.5;
-						ctx.fillStyle = barFill;
 						ctx.fillRect(bx, by, bw, bh);
-					}
-
-					const outline = cellStyle.cellOutline;
-					if (outline !== undefined) {
-						const lw = Math.max(1, outline.widthPx * Math.min(horizontalPixelRatio, verticalPixelRatio));
-						const inset = lw * 0.5;
-						ctx.save();
-						ctx.strokeStyle = outline.color;
-						ctx.lineWidth = lw;
-						ctx.strokeRect(
-							x1b + inset,
-							y1b + inset,
-							Math.max(0, x2b - x1b - lw),
-							Math.max(0, y2b - y1b - lw)
-						);
-						ctx.restore();
 					}
 				}
 
-				const cxCss = (colLeft + colRight) * 0.5;
-				const cyCss = (cellTop + cellBottom) * 0.5;
-				const overlayId = topFootprintOverlayId(col.cellOverlays);
-				const objectId = buildFootprintObjectId({
-					logicalBarIndex: bar.time,
-					price: band.row.price,
-					metricId: col.metricId,
-					segment: slot.segment,
-					overlayId,
-				});
-				nextHits.push({
-					x1: colLeft,
+				const outline = cellStyle.cellOutline;
+				if (outline !== undefined) {
+					const lw = Math.max(1, outline.widthPx * Math.min(hpr, vpr));
+					const inset = lw * 0.5;
+					ctx.strokeStyle = outline.color;
+					ctx.lineWidth = lw;
+					ctx.strokeRect(x1b + inset, y1b + inset, Math.max(0, colWB - lw), Math.max(0, cellHB - lw));
+				}
+
+				rows.push({
 					y1: cellTop,
-					x2: colRight,
 					y2: cellBottom,
-					cx: cxCss,
-					cy: cyCss,
-					objectId,
+					objectId: buildFootprintObjectId({
+						logicalBarIndex: bar.time,
+						price: band.row.price,
+						metricId: col.metricId,
+						segment: slot.segment,
+						overlayId: prepared.topOverlayId,
+					}),
 				});
 			}
+			hitBar.addColumn(colLeft, colRight, rows);
 		}
 
-		if (!skipDraw && options.candleZOrder === 'outlineFront') {
+		if (options.candleZOrder === 'outlineFront') {
 			this._drawCandleChrome(scope, centerCssX, slotBitmap, d, options, priceToCoord);
 		}
 
-		if (!skipDraw) {
-			this._drawCorrectionFlashOverlay(scope, d, options, columnSlots, bands);
-		}
+		this._drawCorrectionFlashOverlay(scope, d, options, columnSlots, bands);
 	}
 
 	private _correctionFlashAlphaForTime(time: unknown, options: HoneycombSeriesOptions): number {
@@ -587,20 +479,36 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 		}
 	}
 
+	/**
+	 * Track revisions for **all** bars (not only visible ones) so a correction on an off-screen bar is
+	 * not mistaken for a first sighting when scrolled into view. The map is bounded: once it grows past
+	 * the current data set it is rebuilt from the bars actually present (handles `setData` shrink).
+	 */
 	private _advanceCorrectionFlashOnRevisions(): void {
 		const data = this._data;
 		const options = this._options;
-		if (data === null || options === null || data.visibleRange === null) {
+		if (data === null || options === null) {
 			return;
 		}
 		const now = footprintCorrectionFlashNowMs();
 		this._pruneExpiredFlash(now);
-		const vr = data.visibleRange;
-		for (let i = vr.from; i < vr.to; i++) {
-			const bar = data.bars[i];
-			if (bar === undefined) {
-				continue;
+		const bars = data.bars;
+		if (this._lastRevisionForFlash.size > bars.length * 2 + 256) {
+			const live = new Set<unknown>();
+			for (const b of bars) {
+				const d = b.originalData;
+				if (isEnrichedCandle(d)) {
+					live.add(d.time);
+				}
 			}
+			for (const t of this._lastRevisionForFlash.keys()) {
+				if (!live.has(t)) {
+					this._lastRevisionForFlash.delete(t);
+				}
+			}
+		}
+		const flashOn = options.correctionFlash === 'subtle' && this._flashAllowed;
+		for (const bar of bars) {
 			const d = bar.originalData;
 			if (!isEnrichedCandle(d)) {
 				continue;
@@ -611,12 +519,10 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 			}
 			const t = d.time;
 			const prev = this._lastRevisionForFlash.get(t);
-			if (
-				options.correctionFlash === 'subtle' &&
-				footprintMotionFlashAllowed() &&
-				prev !== undefined &&
-				rev > prev
-			) {
+			if (prev === rev) {
+				continue;
+			}
+			if (flashOn && prev !== undefined && rev > prev) {
 				this._flashStartMsByTime.set(t, now);
 			}
 			this._lastRevisionForFlash.set(t, rev);
@@ -643,8 +549,8 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 			x2 = Math.max(x2, s.colRightCss);
 		}
 		for (const b of bands) {
-			y1 = Math.min(y1, b.topPx, b.bottomPx);
-			y2 = Math.max(y2, b.topPx, b.bottomPx);
+			y1 = Math.min(y1, b.topPx);
+			y2 = Math.max(y2, b.bottomPx);
 		}
 		if (!(x1 < x2) || !(y1 < y2)) {
 			return;
@@ -661,13 +567,12 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 	private _drawImpl(scope: BitmapCoordinatesRenderingScope, priceToCoord: PriceToCoordinateConverter): void {
 		const data = this._data;
 		const options = this._options;
-		const nextHits: FootprintHitCell[] = [];
+		this._hits.clear();
 		if (data === null || options === null || data.visibleRange === null) {
-			this._hitCells = [];
 			return;
 		}
 
-		const { horizontalPixelRatio, bitmapSize } = scope;
+		const { horizontalPixelRatio } = scope;
 		const { from, to } = data.visibleRange;
 
 		const windowMax = this._resolveWindowMax(data, options, from, to);
@@ -675,12 +580,7 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 		const effectiveBarSpacing = data.barSpacing * Math.max(1, data.conflationFactor);
 		const slotBitmap = alignBarWidth(optimalCandlestickWidth(effectiveBarSpacing, horizontalPixelRatio), horizontalPixelRatio);
 		const slotCss = slotBitmap / horizontalPixelRatio;
-
-		const spacingSig = `${from}|${to}|${slotCss}|${effectiveBarSpacing}|${options.barMetricScope}|${options.layoutDirection}|${options.candleZOrder}|${String(options.bodyVisible)}|${String(options.wicksVisible)}|bam:${options.barAlignMode}|cc:${candleStyleLayoutSig(options)}|${colorRulesLayoutSig(options)}|co:${cellOverlaysLayoutSig(options)}|lod:${String(options.lodOmitNumberGlyphs)}|lodm:${String(options.minFontPx)}|lodM:${String(options.maxFontPx)}|cf:${options.correctionFlash}|hlr:${String(options.honeycombLayoutRevision ?? '')}`;
-		if (this._cachedSpacingSig !== spacingSig) {
-			this._barFpByCandleTime.clear();
-			this._cachedSpacingSig = spacingSig;
-		}
+		const seriesTick = options.tickSize !== undefined && options.tickSize > 0 ? options.tickSize : undefined;
 
 		for (let i = from; i < to; i++) {
 			const bar = data.bars[i];
@@ -691,21 +591,20 @@ export class FootprintRenderer implements ICustomSeriesPaneRenderer {
 			if (!isEnrichedCandle(d)) {
 				continue;
 			}
-
-			const fpNow = barFootprintFingerprint(d, options);
-			const skipDraw =
-				options.barMetricScope === 'perBar' && this._barFpByCandleTime.get(d.time) === fpNow;
-
-			this._renderOneVisibleBar(
-				{ scope, bar, d, options, slotCss, slotBitmap, skipDraw, windowMax, priceToCoord },
-				nextHits
-			);
-
-			this._barFpByCandleTime.set(d.time, fpNow);
+			const priceStep = d.priceStep !== undefined && d.priceStep > 0 ? d.priceStep : seriesTick;
+			this._renderOneVisibleBar({
+				scope,
+				bar,
+				d,
+				derived: this._derived.get(d),
+				options,
+				slotCss,
+				slotBitmap,
+				windowMax,
+				priceToCoord,
+				priceStep,
+			});
 		}
-
-		void bitmapSize;
-		this._hitCells = nextHits;
 	}
 
 	private _drawCandleChrome(

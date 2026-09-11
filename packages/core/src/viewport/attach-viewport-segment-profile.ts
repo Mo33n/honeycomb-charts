@@ -120,6 +120,7 @@ export function attachViewportSegmentProfile(options: AttachViewportSegmentProfi
 	let rafPending = false;
 	let rafId: number | null = null;
 	let detached = false;
+	const initialRafIds: number[] = [];
 	const baselineState: ZoomBaselineState = { baselineVisibleSpan: null };
 
 	const getVisibleSpan = (): number | null => {
@@ -135,7 +136,10 @@ export function attachViewportSegmentProfile(options: AttachViewportSegmentProfi
 		if (detached) {
 			return;
 		}
-		const widthCss = Math.max(1, container.clientWidth);
+		const widthCss = container.clientWidth;
+		if (!(widthCss > 0)) {
+			return;
+		}
 		const visibleSpan = getVisibleSpan();
 		const rawEffective = zoomEffectiveWidthPx(widthCss, visibleSpan, baselineState, densityClamp);
 		const scaled = segmentProfileSelectorWidth({
@@ -156,7 +160,6 @@ export function attachViewportSegmentProfile(options: AttachViewportSegmentProfi
 			layoutId: binding.layoutId,
 		});
 		if (next !== null) {
-			baselineState.baselineVisibleSpan = null;
 			binding.series.setData(getRelayoutData());
 		}
 	};
@@ -179,6 +182,12 @@ export function attachViewportSegmentProfile(options: AttachViewportSegmentProfi
 		}
 		rafId = null;
 		rafPending = false;
+		if (typeof cancelAnimationFrame === 'function') {
+			for (const id of initialRafIds) {
+				cancelAnimationFrame(id);
+			}
+		}
+		initialRafIds.length = 0;
 	};
 
 	const ro = new ResizeObserver(() => schedule());
@@ -205,9 +214,11 @@ export function attachViewportSegmentProfile(options: AttachViewportSegmentProfi
 
 	if (scheduleInitialReconcile) {
 		if (typeof requestAnimationFrame === 'function') {
-			requestAnimationFrame(() => {
-				requestAnimationFrame(() => handle.reconcileNow());
+			const id1 = requestAnimationFrame(() => {
+				const id2 = requestAnimationFrame(() => handle.reconcileNow());
+				initialRafIds.push(id2);
 			});
+			initialRafIds.push(id1);
 		} else {
 			handle.reconcileNow();
 		}

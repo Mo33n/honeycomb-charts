@@ -9,7 +9,7 @@ import {
 
 function mockCtx(): Pick<CanvasRenderingContext2D, 'measureText'> {
 	return {
-		measureText: (s: string) => ({ width: s.length * 6 }),
+		measureText: (s: string) => ({ width: s.length * 6 }) as TextMetrics,
 	};
 }
 

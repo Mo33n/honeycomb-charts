@@ -48,8 +48,11 @@ async function main() {
 	}
 
 	await cp(join(honeycombRoot, 'config.json'), join(vendorRoot, 'catalog.json'));
+	for (const dts of ['chart-binding.d.ts', 'mutation-scheduler.d.ts']) {
+		await cp(join(honeycombRoot, 'lib', dts), join(vendorLib, dts));
+	}
 	console.log(
-		`[sync-vendor] ${String(RUNTIME_LIB_FILES.length)} lib module(s) + catalog.json → vendor/`,
+		`[sync-vendor] ${String(RUNTIME_LIB_FILES.length)} lib module(s) + typings + catalog.json → vendor/`,
 	);
 }
 

@@ -182,6 +182,62 @@ async function main(): Promise<void> {
 			errors.push(`unexpected canvas size: ${JSON.stringify(canvasBox)}`);
 		}
 
+		const countLit = async (): Promise<number> => page.evaluate(() => {
+			const canvas = document.querySelector('canvas');
+			if (!(canvas instanceof HTMLCanvasElement)) {
+				return 0;
+			}
+			const ctx = canvas.getContext('2d');
+			if (ctx === null) {
+				return 0;
+			}
+			const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+			let n = 0;
+			for (let i = 0; i < img.data.length; i += 4) {
+				if (img.data[i + 3]! > 8 && img.data[i]! + img.data[i + 1]! + img.data[i + 2]! > 12) {
+					n += 1;
+				}
+			}
+			return n;
+		});
+		const forcePaint = async (): Promise<void> => {
+			await page.evaluate(() => {
+				const w = globalThis as unknown as { __footprintHarness?: { series: { applyOptions: (o: object) => void }; chart: { timeScale: () => { fitContent: () => void } } } };
+				w.__footprintHarness?.series.applyOptions({});
+				w.__footprintHarness?.chart.timeScale().fitContent();
+			});
+			await new Promise<void>(r => {
+				setTimeout(r, 40);
+			});
+		};
+		await forcePaint();
+		const lit1 = await countLit();
+		await forcePaint();
+		const lit2 = await countLit();
+		await page.evaluate(() => {
+			const w = globalThis as unknown as {
+				__footprintHarness?: { series: { update: (bar: unknown) => void } };
+			};
+			w.__footprintHarness?.series.update({
+				time: 1700003600,
+				open: 101,
+				high: 103,
+				low: 100,
+				close: 102.25,
+				revision: 1,
+				levels: [{ price: 101, values: { bid: 21, ask: 20, delta: 1 } }],
+			});
+		});
+		await forcePaint();
+		const lit3 = await countLit();
+		if (lit1 < 80 || lit2 < 80 || lit3 < 80) {
+			errors.push(`paint-stability: pane went blank (lit ${lit1}/${lit2}/${lit3})`);
+		}
+		await page.evaluate(() => {
+			const w = globalThis as unknown as { resetFootprintHarnessData?: () => void };
+			w.resetFootprintHarnessData?.();
+		});
+
 		const canvas = await page.$('canvas');
 		const box = canvas !== null ? await canvas.boundingBox() : null;
 		if (box === null) {

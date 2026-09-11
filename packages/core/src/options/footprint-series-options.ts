@@ -3,6 +3,7 @@ import { customSeriesDefaultOptions, type CustomSeriesOptions } from 'lightweigh
 import type { FootprintLayoutDirection } from '../layout/layout-direction.js';
 import type { GenericCellOverlay } from '../generic-footprint/model.js';
 import type { FootprintColumnColorRule } from '../rules/column-color-rules.js';
+import type { LodTierPolicy } from '../render/lod-tier.js';
 
 export type { FootprintLayoutDirection } from '../layout/layout-direction.js';
 
@@ -114,6 +115,19 @@ export interface HoneycombStyleExtension {
 	readonly correctionFlash: CorrectionFlashMode;
 	/** Candlestick chrome colors (wick + body fill/border by direction). */
 	readonly candleStyle: FootprintCandleStyle;
+	/** CSS font family for cell text. */
+	readonly fontFamily: string;
+	/**
+	 * Instrument tick size. When set (or when a bar carries `priceStep`), row bands are exactly one tick tall
+	 * and sparse rows leave gaps (ADR-008). `undefined` keeps neighbour-midpoint geometry.
+	 */
+	readonly tickSize?: number;
+	/** Zoom LOD tiers (candle / compact / full). See `render/lod-tier.ts`. */
+	readonly lodTiers?: Partial<LodTierPolicy>;
+	/**
+	 * @deprecated Pass `onRevision` to the {@link HoneycombSeries} constructor instead; callbacks inside
+	 * LWC options are not serialisable and are lost by `applyOptions` merges.
+	 */
 	readonly onRevision?: (event: FootprintRevisionEvent<unknown>) => void;
 	/**
 	 * Compiler segment-plan revision; folded into footprint renderer spacing digest (CT-P1-13).
@@ -153,6 +167,7 @@ export const honeycombStyleDefaults: HoneycombStyleExtension = {
 	barAlignMode: 'positiveLeftNegativeRight',
 	lodOmitNumberGlyphs: false,
 	correctionFlash: 'off',
+	fontFamily: 'sans-serif',
 	candleStyle: {
 		wickColor: '#c8cbd2',
 		bullBodyFill: 'rgba(38,166,154,0.25)',

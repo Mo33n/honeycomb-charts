@@ -34,8 +34,16 @@ describe('parsePath (RFC-0002 §2)', () => {
 		}
 	});
 
+	it('accepts hyphenated identifiers', () => {
+		const p = parsePath('levels.0.values.bid-ask');
+		assert.deepEqual(
+			p.segments.map((s) => (s.type === 'ident' ? s.name : s.index)),
+			['levels', 0, 'values', 'bid-ask']
+		);
+	});
+
 	it('rejects invalid segments and negative index text', () => {
-		assert.throws(() => parsePath('bad-seg'), (e) => e.code === 'PATH_INVALID_SEGMENT');
+		assert.throws(() => parsePath('bad seg'), (e) => e.code === 'PATH_INVALID_SEGMENT');
 		assert.throws(() => parsePath('a.-1'), (e) => e.code === 'PATH_INVALID_SEGMENT');
 	});
 

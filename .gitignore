@@ -5,8 +5,7 @@ node_modules/
 dist/
 packages/core/vendor/
 
-# Documentation tree (author locally or publish separately)
-docs/
+# Generated docs site only — source docs are tracked
 docs-site/
 
 # Generated / local sample data

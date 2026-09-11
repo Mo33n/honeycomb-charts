@@ -4,6 +4,7 @@ import type { WhitespaceData } from 'lightweight-charts';
 import type { HoneycombSeriesOptions } from '../options/footprint-series-options.js';
 import type { EnrichedCandle, FootprintLevelRow } from '../schema/types.js';
 import { findLevelIndexByPrice } from '../schema/price-level-match.js';
+import { timesEqual } from '../schema/time-equal.js';
 import { MAX_LEVELS_PER_BAR, sanitizeEnrichedCandle, type SanitizeFootprintOptions } from '../schema/sanitize.js';
 
 /**
@@ -25,16 +26,24 @@ export interface ApplyFootprintLevelPatchInput<HorzScaleItem> {
 	readonly revision?: number;
 }
 
-export type FootprintPatchSeriesApi<HorzScaleItem> = Pick<
-	ISeriesApi<
+export type FootprintPatchSeriesApi<HorzScaleItem> = {
+	data: ISeriesApi<
 		'Custom',
 		HorzScaleItem,
 		EnrichedCandle<HorzScaleItem> | WhitespaceData<HorzScaleItem>,
 		HoneycombSeriesOptions,
 		unknown
-	>,
-	'data' | 'update' | 'options'
->;
+	>['data'];
+	options: ISeriesApi<
+		'Custom',
+		HorzScaleItem,
+		EnrichedCandle<HorzScaleItem> | WhitespaceData<HorzScaleItem>,
+		HoneycombSeriesOptions,
+		unknown
+	>['options'];
+	/** LWC ≥4.2: `historicalUpdate=true` mutates a non-trailing bar without a full `setData`. */
+	update: (bar: EnrichedCandle<HorzScaleItem>, historicalUpdate?: boolean) => void;
+};
 
 function isEnrichedFootprintBar<HorzScaleItem>(
 	bar: EnrichedCandle<HorzScaleItem> | WhitespaceData<HorzScaleItem>
@@ -60,7 +69,7 @@ function findBarIndex<HorzScaleItem>(
 	time: HorzScaleItem
 ): number {
 	for (let i = 0; i < data.length; i++) {
-		if (data[i]!.time === time) {
+		if (timesEqual(data[i]!.time, time)) {
 			return i;
 		}
 	}
@@ -167,5 +176,6 @@ export function applyFootprintLevelPatch<HorzScaleItem>(
 	};
 
 	const { candle } = sanitizeEnrichedCandle(draft, sanitizeOptions);
-	series.update(candle);
+	const historicalUpdate = idx !== data.length - 1;
+	series.update(candle, historicalUpdate);
 }

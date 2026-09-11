@@ -5,6 +5,7 @@
 
 import type { IFootprintDataAdapter } from './footprint-adapter-contract.js';
 import type { FootprintBarKeyFn, FootprintTickLike } from './footprint-tick.js';
+import { isValidFootprintTick } from './footprint-tick.js';
 
 export type { FootprintBarKeyFn, FootprintTickLike } from './footprint-tick.js';
 
@@ -61,6 +62,9 @@ export class FootprintDataAdapter implements IFootprintDataAdapter {
 	}
 
 	public pushTick(tick: FootprintTickLike): void {
+		if (!isValidFootprintTick(tick)) {
+			return;
+		}
 		if (this._queue.length >= this._opts.maxQueuedTicks) {
 			const dropped = this._queue.shift();
 			if (dropped !== undefined) {

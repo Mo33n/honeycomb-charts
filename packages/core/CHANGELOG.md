@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.5] — 2026-09-12
+
+### Fixed
+
+- Footprint pane no longer goes blank after the first paint (removed skip-draw cache; LWC is immediate-mode).
+- Historical bar mutations use `series.update(bar, true)` instead of `setData` of the full array.
+- Missing footprint metrics render empty (not `0`); overflow levels merge to a coarser `priceStep`.
+- Viewport attach ignores `clientWidth === 0` and cancels the initial double-rAF on detach.
+
+### Added
+
+- `priceStep` / `tickSize`, structured `FootprintDataIssue`, side-aware `aggregateTicksToLevels`.
+- Shared render core: `BarDerivedCache`, LOD tiers, `fitNumberText`, `HitIndex`.
+- Mutation scheduler coalescing, `stats()`, `onError`.
+
+### Deprecated
+
+- **LWC entry / `@mo33n/honeycomb-charts` as long-term Chart Desk runtime (W5-07).**  
+  Successor: `@tornado-charts/honeycomb` on `@tornado-charts/core` (no `lightweight-charts` peer in the main tornado honeycomb package).  
+  Bridge note: `tornado-charts/docs/BRIDGE_LWC_HONEYCOMB.md`.  
+  TT cutover must be **feature-flagged** (`chartsDesk.honeycombRuntime`) with rollback — see `tornado-charts/docs/engineering/W5-04-tt-honeycomb-flag-spike.md`.  
+  Dual path is **not** supported as equal forever. Optional thin LWC bridge only during the deprecation window.  
+  Removing the `lightweight-charts` peer has a non-zero eng cost (estimate in W5-04); do not silent-break hosts.
+
 ### Added
 
 - **Viewport segment profiles:** `attachViewportSegmentProfile` wires resize + visible-range → `onViewportWidthCss` with zoom-density mapping, Σweights scaling, and per-bar readability floor; helpers `segmentProfileSelectorWidth`, `zoomEffectiveWidthPx`, `segmentProfileRulesForHostLayout`, `sumTrackWeightsForLayout`, `medianProfileTrackWeightFromRules`, `smallestPositiveProfileBreakpointPx`.

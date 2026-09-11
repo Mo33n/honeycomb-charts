@@ -1,8 +1,12 @@
 # `@mo33n/honeycomb-charts`
 
+> **DEPRECATED (W5-07):** LWC entry is deprecated for new Chart Desk work.  
+> Prefer **`@tornado-charts/honeycomb`** + **`@tornado-charts/core`**.  
+> Bridge / sunset: [`tornado-charts/docs/BRIDGE_LWC_HONEYCOMB.md`](../../../tornado-charts/docs/BRIDGE_LWC_HONEYCOMB.md) · TT flag spike: [`W5-04`](../../../tornado-charts/docs/engineering/W5-04-tt-honeycomb-flag-spike.md).
+
 Footprint (order-flow style) **custom series** for [Lightweight Charts](https://www.tradingview.com/lightweight-charts/).
 
-Peer dependency: `lightweight-charts` ≥ 5.
+Peer dependency: `lightweight-charts` ≥ 5 (removal cost tracked in W5-04 — not free).
 
 ## Install
 

@@ -15,7 +15,11 @@ import { buildRowVerticalBands } from '../layout/row-geometry.js';
 import { optimalCandlestickWidth } from '../layout/optimal-column-width.js';
 import type { GenericFootprintSeriesOptions } from '../options/generic-footprint-series-options.js';
 import type { EnrichedCandle, FootprintLevelRow } from '../schema/types.js';
-import { formatNumberCellText } from './format-cell-text.js';
+import { BarDerivedCache } from './bar-derived.js';
+import { HitIndex, type HitCellEntry } from './hit-index.js';
+import { resolveLodTier, resolveLodTierPolicy, type LodTier } from './lod-tier.js';
+import { fitNumberText, fitText } from './text-fit.js';
+import { TextMeasureCache } from './text-measure-cache.js';
 
 type HistogramSlot = Extract<GenericFootprintSlot, { role: 'histogram' }>;
 type NumberSlot = Extract<GenericFootprintSlot, { role: 'number' }>;
@@ -39,16 +43,6 @@ export function shouldHideGenericSlotForLod(
 	return false;
 }
 
-interface GenericHitCell {
-	readonly x1: number;
-	readonly y1: number;
-	readonly x2: number;
-	readonly y2: number;
-	readonly cx: number;
-	readonly cy: number;
-	readonly objectId: string;
-}
-
 function clamp01(t: number): number {
 	if (!Number.isFinite(t)) {
 		return 0;
@@ -57,21 +51,22 @@ function clamp01(t: number): number {
 }
 
 /**
- * Normalized fill for one heatmap cell (ADR-0004 `normalize: barMaxAbs` — `denom` is max |metric| in the bar).
+ * Normalized fill for one heatmap cell. Uses theme heatmap colors when set; otherwise sequential HSL.
  */
-function heatmapCellBackground(slot: HeatmapSlot, _theme: GenericFootprintTheme, value: number, denom: number): string {
+function heatmapCellBackground(slot: HeatmapSlot, theme: GenericFootprintTheme, value: number, denom: number): string {
 	const d = denom > 0 && Number.isFinite(denom) ? denom : 0;
 	const t = d > 0 ? clamp01(Math.abs(value) / d) : 0;
 	const mode = slot.colorMode ?? 'sequential';
 	if (mode === 'diverging') {
-		const s = d > 0 ? clamp01(Math.abs(value) / d) : 0;
-		if (value >= 0) {
-			return `hsl(145, 52%, ${24 + 40 * s}%)`;
-		}
-		return `hsl(350, 58%, ${30 + 36 * s}%)`;
+		return value >= 0
+			? (theme.heatmapPositive ?? 'rgb(102, 187, 106)')
+			: (theme.heatmapNegative ?? 'rgb(239, 83, 80)');
 	}
 	if (mode === 'valueSecondary') {
-		return `hsl(205, 72%, ${26 + 34 * t}%)`;
+		return theme.heatmapBase ?? `hsl(205, 72%, ${26 + 34 * t}%)`;
+	}
+	if (theme.heatmapBase !== undefined) {
+		return theme.heatmapBase;
 	}
 	return `hsl(210, 70%, ${22 + 40 * t}%)`;
 }
@@ -100,7 +95,15 @@ function alignBarWidth(barWidth: number, horizontalPixelRatio: number): number {
 	return w;
 }
 
-function gridStep(pMin: number, pMax: number): number {
+function gridStep(pMin: number, pMax: number, tickSize?: number): number {
+	if (tickSize !== undefined && tickSize > 0) {
+		const span = Math.max(tickSize, pMax - pMin);
+		const ticks = span / tickSize;
+		if (ticks <= 16) {
+			return tickSize;
+		}
+		return tickSize * Math.ceil(ticks / 16);
+	}
 	const span = pMax - pMin;
 	if (span <= 0.75) {
 		return 0.125;
@@ -114,45 +117,9 @@ function gridStep(pMin: number, pMax: number): number {
 	return 1;
 }
 
-function readMetric(values: Readonly<Record<string, number>>, id: string): number {
+function readMetric(values: Readonly<Record<string, number>>, id: string): number | undefined {
 	const v = values[id];
-	return typeof v === 'number' && Number.isFinite(v) ? v : 0;
-}
-
-function maxAbsMetricInBar(levels: readonly FootprintLevelRow[], metricId: string): number {
-	let m = 0;
-	for (const r of levels) {
-		m = Math.max(m, Math.abs(readMetric(r.values, metricId)));
-	}
-	return m;
-}
-
-function pocRowIndexByMetric(sortedHighFirst: readonly FootprintLevelRow[], metricId: string): number {
-	if (sortedHighFirst.length === 0) {
-		return 0;
-	}
-	let best = Math.abs(readMetric(sortedHighFirst[0]!.values, metricId));
-	let idx = 0;
-	for (let i = 1; i < sortedHighFirst.length; i++) {
-		const v = Math.abs(readMetric(sortedHighFirst[i]!.values, metricId));
-		if (v > best) {
-			best = v;
-			idx = i;
-		}
-	}
-	return idx;
-}
-
-function resolvePocRowIndex(
-	options: GenericFootprintSeriesOptions,
-	sortedHighFirst: readonly FootprintLevelRow[]
-): number | null {
-	const id = options.pocMetricId?.trim();
-	if (id === undefined || id === '') {
-		// Require explicit user intent for POC highlighting.
-		return null;
-	}
-	return pocRowIndexByMetric(sortedHighFirst, id);
+	return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
 function histogramColor(slot: HistogramSlot, theme: GenericFootprintTheme): string {
@@ -184,7 +151,10 @@ function histogramBarFill(slot: HistogramSlot, theme: GenericFootprintTheme, val
 function sumMetricInLevels(levels: readonly FootprintLevelRow[], metricId: string): number {
 	let t = 0;
 	for (const row of levels) {
-		t += readMetric(row.values, metricId);
+		const v = readMetric(row.values, metricId);
+		if (v !== undefined) {
+			t += v;
+		}
 	}
 	return t;
 }
@@ -207,13 +177,6 @@ function numberSlotTextColor(theme: GenericFootprintTheme, value: number, slot: 
 		return barSummaryTextColor(theme, value, true);
 	}
 	return theme.textPrimary;
-}
-
-function formatHistogramGlyph(value: number): string {
-	if (!Number.isFinite(value)) {
-		return '';
-	}
-	return String(Math.round(value));
 }
 
 function scaleMonoFont(fontCss: string, vpr: number): string {
@@ -313,27 +276,20 @@ function visiblePriceBounds(
 export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 	private _data: PaneRendererCustomData<Time, EnrichedCandle<Time>> | null = null;
 	private _options: GenericFootprintSeriesOptions | null = null;
-	/** Bumps when `honeycombLayoutRevision` changes so future per-bar/text caches can reset (CT-P1-13). */
-	private _layoutDependencyGeneration = 0;
-	private _hitCells: GenericHitCell[] = [];
+	private readonly _hits = new HitIndex();
+	private readonly _derived = new BarDerivedCache();
+	private readonly _textMeasure = new TextMeasureCache();
 
 	public update(data: PaneRendererCustomData<Time, EnrichedCandle<Time>>, options: GenericFootprintSeriesOptions): void {
 		this._data = data;
-		const prevRev = this._options?.honeycombLayoutRevision;
-		const nextRev = options.honeycombLayoutRevision;
-		if (prevRev !== nextRev) {
-			this._layoutDependencyGeneration += 1;
-		}
 		this._options = options;
-		this._hitCells = [];
 	}
 
 	/** Drop renderer caches (e.g. series teardown). */
 	public clearRendererState(): void {
 		this._data = null;
 		this._options = null;
-		this._hitCells = [];
-		this._layoutDependencyGeneration = 0;
+		this._hits.clear();
 	}
 
 	public draw(
@@ -353,40 +309,33 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		priceConverter: PriceToCoordinateConverter
 	): CustomSeriesHitTestResult | null {
 		void priceConverter;
-		for (let i = this._hitCells.length - 1; i >= 0; i--) {
-			const cell = this._hitCells[i]!;
-			if (x >= cell.x1 && x <= cell.x2 && y >= cell.y1 && y <= cell.y2) {
-				const dx = x - cell.cx;
-				const dy = y - cell.cy;
-				return {
-					distance: Math.sqrt(dx * dx + dy * dy),
-					objectId: cell.objectId,
-					type: 'custom',
-				};
-			}
+		const hit = this._hits.hitTest(x, y);
+		if (hit === null) {
+			return null;
 		}
-		return null;
+		return { distance: hit.distance, objectId: hit.objectId, type: 'custom' };
 	}
 
 	private _drawImpl(scope: BitmapCoordinatesRenderingScope, priceToCoord: PriceToCoordinateConverter): void {
 		const data = this._data;
 		const options = this._options;
 		if (data === null || options === null || data.visibleRange === null) {
-			this._hitCells = [];
+			this._hits.clear();
 			return;
 		}
 		const { context: ctx, horizontalPixelRatio: hpr, verticalPixelRatio: vpr, bitmapSize } = scope;
 		const { from, to } = data.visibleRange;
-		const nextHits: GenericHitCell[] = [];
+		this._hits.clear();
 
 		const { pMin, pMax } = visiblePriceBounds(data, from, to);
+		const seriesTick = options.tickSize !== undefined && options.tickSize > 0 ? options.tickSize : undefined;
 
 		if (options.showPriceGrid) {
 			ctx.save();
 			ctx.strokeStyle = options.theme.gridColor;
 			ctx.lineWidth = Math.max(1, Math.floor(hpr));
 			ctx.setLineDash([...options.theme.gridDash]);
-			const step = gridStep(pMin, pMax);
+			const step = gridStep(pMin, pMax, seriesTick);
 			for (let p = Math.ceil(pMin / step) * step; p <= pMax + 1e-9; p += step) {
 				const y = priceToCoord(p);
 				if (y === null) {
@@ -414,22 +363,8 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 			if (!isEnrichedCandle(d)) {
 				continue;
 			}
-			this._drawOneBar(scope, bar.x, slotCss, d, options, priceToCoord, i, nextHits);
+			this._drawOneBar(scope, bar.x, slotCss, d, options, priceToCoord, i, seriesTick);
 		}
-		this._hitCells = nextHits;
-	}
-
-	private _pushGenericHit(
-		nextHits: GenericHitCell[],
-		x1: number,
-		y1: number,
-		x2: number,
-		y2: number,
-		objectId: string
-	): void {
-		const cx = (x1 + x2) * 0.5;
-		const cy = (y1 + y2) * 0.5;
-		nextHits.push({ x1, y1, x2, y2, cx, cy, objectId });
 	}
 
 	private _drawOneBar(
@@ -440,14 +375,15 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		options: GenericFootprintSeriesOptions,
 		priceToCoord: PriceToCoordinateConverter,
 		logicalIndex: number,
-		nextHits: GenericHitCell[]
+		seriesTick: number | undefined
 	): void {
 		const { context: ctx, horizontalPixelRatio: hpr, verticalPixelRatio: vpr } = scope;
 		const theme = options.theme;
+		const derived = this._derived.get(d);
 		const f = Math.max(0, Math.min(0.35, options.candleStripFraction));
 		const gap = 0;
-		const slotAreaW = Math.max(24, slotCss * (1 - f) - gap);
-		const candleW = Math.max(4, slotCss - slotAreaW - gap);
+		const slotAreaW = Math.max(1, slotCss * (1 - f) - gap);
+		const candleW = Math.max(1, slotCss - slotAreaW - gap);
 		const boxLeft = centerCssX - slotCss * 0.5;
 		const candleGapAfterCss = Math.max(0, Number(options.candleGapAfterCss ?? 0));
 		const candleInsetLeftCss = Math.max(0, Number(options.candleInsetLeftCss ?? 0));
@@ -481,8 +417,16 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 
 		const slotBlockCenterCss = boxLeft + slotAreaW * 0.5;
 
-		const bands = buildRowVerticalBands(d, d.levels, toY);
-		if (bands.length === 0) {
+		const priceStep = d.priceStep !== undefined && d.priceStep > 0 ? d.priceStep : seriesTick;
+		const bands = buildRowVerticalBands(d, derived.levelsAsc, toY, priceStep);
+		let rowCssPx: number | null = null;
+		if (bands.length > 0) {
+			const first = bands[0]!;
+			const last = bands[bands.length - 1]!;
+			rowCssPx = (Math.max(first.bottomPx, last.bottomPx) - Math.min(first.topPx, last.topPx)) / bands.length;
+		}
+		const tier: LodTier = resolveLodTier(slotCss, rowCssPx, resolveLodTierPolicy(options.lodTiers));
+		if (bands.length === 0 || tier === 'candle') {
 			if (options.candleLaneVisible !== false) {
 				this._drawCandleStrip({
 					ctx,
@@ -509,18 +453,11 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 			return;
 		}
 
-		const sortedHigh = [...d.levels].sort((a, b) => b.price - a.price);
-		const maxByMetric = new Map<string, number>();
-		for (const sl of options.slots) {
-			if (shouldHideGenericSlotForLod(sl, options, slotAreaW)) {
-				continue;
-			}
-			if (sl.role === 'histogram' || sl.role === 'heatmapCell' || sl.role === 'bar') {
-				maxByMetric.set(sl.metricId, maxAbsMetricInBar(d.levels, sl.metricId));
-			}
-		}
-		const pocI = resolvePocRowIndex(options, sortedHigh);
-		const pocPrice = pocI === null ? undefined : sortedHigh[pocI]?.price;
+		const pocId = options.pocMetricId?.trim();
+		const pocIdx = pocId !== undefined && pocId !== '' ? derived.pocIndex(pocId) : -1;
+		const pocPrice = pocIdx >= 0 ? derived.levelsAsc[pocIdx]?.price : undefined;
+		const hitBar = this._hits.beginBar(centerCssX - slotCss * 0.5, centerCssX + slotCss * 0.5);
+		const colRows: HitCellEntry[][] = options.slots.map(() => []);
 
 		const xSlotsCss = slotXs[0] ?? boxLeft;
 		const blockWCss = slotWidths.reduce((a, b) => a + b, 0);
@@ -572,7 +509,7 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 				}
 				if (slot.role === 'histogram') {
 					const v = readMetric(row.values, slot.metricId);
-					const denom = maxByMetric.get(slot.metricId) ?? 0;
+					const denom = derived.maxAbs(slot.metricId);
 					this._drawHistogramSlotCss({
 						ctx,
 						hpr,
@@ -585,7 +522,7 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 						h: cellH,
 						value: v,
 						denom,
-						showValues: options.histogramShowValues,
+						showValues: options.histogramShowValues && tier === 'full',
 						fontPxCss,
 					});
 				} else if (slot.role === 'number') {
@@ -602,10 +539,12 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 						h: cellH,
 						value: v,
 						fontPxCss,
+						drawText: tier === 'full',
+						placeholder: options.missingValuePlaceholder,
 					});
 				} else if (slot.role === 'heatmapCell') {
 					const v = readMetric(row.values, slot.metricId);
-					const denom = maxByMetric.get(slot.metricId) ?? 0;
+					const denom = derived.maxAbs(slot.metricId);
 					this._drawHeatmapSlotCss({
 						ctx,
 						hpr,
@@ -619,6 +558,7 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 						value: v,
 						denom,
 						fontPxCss,
+						drawText: tier === 'full',
 					});
 				} else if (slot.role === 'ratio') {
 					const num = readMetric(row.values, slot.metricId);
@@ -635,45 +575,40 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 						numerator: num,
 						denominator: den,
 						fontPxCss,
+						drawText: tier === 'full',
 					});
-				} else {
+				} else if (slot.role === 'bar') {
 					const v = readMetric(row.values, slot.metricId);
-					const denom = maxByMetric.get(slot.metricId) ?? 0;
-					const t = denom > 0 ? Math.max(-1, Math.min(1, v / denom)) : 0;
-					const bw = Math.max(1, Math.floor(slotInnerW * hpr * Math.abs(t)));
-					const bh = Math.max(1, Math.floor((cellH * 0.38) * vpr));
-					const xL = slotInnerLeftCss * hpr;
-					const xR = (slotInnerLeftCss + slotInnerW) * hpr;
-					const bx = genericBarAlignX(slot.barAlignMode, t, xL, xR, bw);
-					const by = (cellTop + cellH * 0.5) * vpr - bh * 0.5;
-					ctx.fillStyle = t >= 0
-						? (slot.barPositiveColor ?? '#26a69a')
-						: (slot.barNegativeColor ?? '#ef5350');
-					ctx.fillRect(bx, by, bw, bh);
-				}
-				const mId = slotPrimaryMetricId(slot);
-				const baseId = buildGenericFootprintObjectId({
-					logicalBarIndex: logicalIndex,
-					price: row.price,
-					slotIndex: s,
-					overlayId: '__cell__',
-					metricId: mId,
-				});
-				this._pushGenericHit(nextHits, slotInnerLeftCss, cellTop, slotInnerLeftCss + slotInnerW, cellBottom, baseId);
-				if (colOvs !== undefined) {
-					for (const ov of colOvs) {
-						if (ov.kind === 'cellBand') {
-							const oid = buildGenericFootprintObjectId({
-								logicalBarIndex: logicalIndex,
-								price: row.price,
-								slotIndex: s,
-								overlayId: ov.id,
-								metricId: mId,
-							});
-							this._pushGenericHit(nextHits, slotInnerLeftCss, cellTop, slotInnerLeftCss + slotInnerW, cellBottom, oid);
+					if (v !== undefined) {
+						const denom = Math.max(1e-9, derived.maxAbs(slot.metricId));
+						const t = Math.max(-1, Math.min(1, v / denom));
+						const bw = Math.floor(slotInnerW * hpr * Math.abs(t));
+						if (bw > 0) {
+							const bh = Math.max(1, Math.floor((cellH * 0.38) * vpr));
+							const xL = slotInnerLeftCss * hpr;
+							const xR = (slotInnerLeftCss + slotInnerW) * hpr;
+							const bx = genericBarAlignX(slot.barAlignMode, t, xL, xR, bw);
+							const by = (cellTop + cellH * 0.5) * vpr - bh * 0.5;
+							ctx.fillStyle = t >= 0
+								? (slot.barPositiveColor ?? theme.histogramSignPositive)
+								: (slot.barNegativeColor ?? theme.histogramSignNegative);
+							ctx.fillRect(bx, by, bw, bh);
 						}
 					}
 				}
+				const mId = slotPrimaryMetricId(slot);
+				const topOv = colOvs !== undefined && colOvs.length > 0 ? colOvs[colOvs.length - 1]!.id : '__cell__';
+				colRows[s]!.push({
+					y1: cellTop,
+					y2: cellBottom,
+					objectId: buildGenericFootprintObjectId({
+						logicalBarIndex: logicalIndex,
+						price: row.price,
+						slotIndex: s,
+						overlayId: topOv,
+						metricId: mId,
+					}),
+				});
 			}
 
 			const y1b = Math.round(cellBottom * vpr);
@@ -699,13 +634,19 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 			for (let s = 1; s < options.slots.length; s++) {
 				const vx = slotXs[s] ?? boxLeft;
 				const xb = Math.round(vx * hpr);
-				ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+				ctx.strokeStyle = theme.columnDivider ?? 'rgba(255,255,255,0.08)';
 				ctx.lineWidth = 1;
 				ctx.beginPath();
 				ctx.moveTo(xb, Math.round(cellTop * vpr));
 				ctx.lineTo(xb, y1b);
 				ctx.stroke();
 			}
+		}
+
+		for (let s = 0; s < options.slots.length; s++) {
+			const left = slotXs[s] ?? boxLeft;
+			const sw = slotWidths[s] ?? 0;
+			hitBar.addColumn(left, left + sw, colRows[s] ?? []);
 		}
 
 		if (options.candleLaneVisible !== false) {
@@ -808,12 +749,15 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		y0: number;
 		w: number;
 		h: number;
-		value: number;
+		value: number | undefined;
 		denom: number;
 		showValues: boolean;
 		fontPxCss: number;
 	}): void {
 		const { ctx, hpr, vpr, slot, theme, x, y0, w, h, value, denom, showValues, fontPxCss } = args;
+		if (value === undefined) {
+			return;
+		}
 		const tLin = denom > 0 ? Math.min(1, Math.abs(value) / denom) : 0;
 		const gammaRaw = slot.histogramLengthGamma;
 		const gamma =
@@ -848,12 +792,13 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		}
 
 		if (showValues) {
-			const text = formatHistogramGlyph(value);
+			const fontCss = scaleMonoFontAtPx(theme.histogramValueFont ?? theme.numberFont, fontPxCss, vpr);
+			ctx.save();
+			ctx.font = fontCss;
+			const text = fitNumberText(ctx, this._textMeasure, fontCss, value, w * hpr - 2);
 			if (text !== '') {
 				const tx = Math.round((x + w * 0.5) * hpr);
 				const ty = Math.round((by + bh * 0.5) * vpr);
-				ctx.save();
-				ctx.font = scaleMonoFontAtPx(theme.histogramValueFont ?? theme.numberFont, fontPxCss, vpr);
 				ctx.textAlign = 'center';
 				ctx.textBaseline = 'middle';
 				ctx.lineJoin = 'round';
@@ -862,8 +807,8 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 				ctx.strokeText(text, tx, ty);
 				ctx.fillStyle = theme.histogramValueColor ?? 'rgba(252,252,255,0.96)';
 				ctx.fillText(text, tx, ty);
-				ctx.restore();
 			}
+			ctx.restore();
 		}
 	}
 
@@ -877,10 +822,12 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		y0: number;
 		w: number;
 		h: number;
-		value: number;
+		value: number | undefined;
 		fontPxCss: number;
+		drawText: boolean;
+		placeholder: string;
 	}): void {
-		const { ctx, hpr, vpr, theme, slot, x, y0, w, h, value, fontPxCss } = args;
+		const { ctx, hpr, vpr, theme, slot, x, y0, w, h, value, fontPxCss, drawText, placeholder } = args;
 		const x0 = Math.round(x * hpr);
 		const y0b = Math.round(y0 * vpr);
 		const w0 = Math.max(1, Math.round(w * hpr));
@@ -891,13 +838,19 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 			ctx.fillStyle = bg;
 			ctx.fillRect(x0, y0b, w0, h0b);
 		}
-		ctx.font = scaleMonoFontAtPx(theme.numberFont, fontPxCss, vpr);
-		ctx.textAlign = 'center';
-		ctx.textBaseline = 'middle';
-		ctx.fillStyle = numberSlotTextColor(theme, value, slot);
-		const maxChars = Math.max(2, Math.floor(w / (fontPxCss * 0.55)));
-		const text = formatNumberCellText(value, { maxChars });
-		ctx.fillText(text, Math.round((x + w * 0.5) * hpr), Math.round((y0 + h * 0.5) * vpr));
+		if (drawText) {
+			const fontCss = scaleMonoFontAtPx(theme.numberFont, fontPxCss, vpr);
+			ctx.font = fontCss;
+			ctx.textAlign = 'center';
+			ctx.textBaseline = 'middle';
+			const text = value === undefined
+				? fitText(ctx, this._textMeasure, fontCss, placeholder, w0)
+				: fitNumberText(ctx, this._textMeasure, fontCss, value, w0);
+			if (text !== '') {
+				ctx.fillStyle = value === undefined ? theme.textPrimary : numberSlotTextColor(theme, value, slot);
+				ctx.fillText(text, Math.round((x + w * 0.5) * hpr), Math.round((y0 + h * 0.5) * vpr));
+			}
+		}
 		ctx.restore();
 	}
 
@@ -911,11 +864,15 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		y0: number;
 		w: number;
 		h: number;
-		value: number;
+		value: number | undefined;
 		denom: number;
 		fontPxCss: number;
+		drawText: boolean;
 	}): void {
-		const { ctx, hpr, vpr, theme, slot, x, y0, w, h, value, denom, fontPxCss } = args;
+		const { ctx, hpr, vpr, theme, slot, x, y0, w, h, value, denom, fontPxCss, drawText } = args;
+		if (value === undefined) {
+			return;
+		}
 		const pad = 1;
 		const x0 = Math.round((x + pad) * hpr);
 		const y0b = Math.round((y0 + pad) * vpr);
@@ -931,15 +888,19 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 			ctx.fillStyle = heatmapCellBackground(slot, theme, value, denom);
 			ctx.fillRect(x0, y0b, w0, h0b);
 		}
-		ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+		ctx.strokeStyle = theme.columnDivider ?? 'rgba(255,255,255,0.08)';
 		ctx.lineWidth = 1;
 		ctx.strokeRect(x0 + 0.5, y0b + 0.5, Math.max(0, w0 - 1), Math.max(0, h0b - 1));
-		if (h * vpr >= 13) {
-			ctx.font = scaleMonoFontAtPx(theme.numberFont, fontPxCss, vpr);
-			ctx.textAlign = 'center';
-			ctx.textBaseline = 'middle';
-			ctx.fillStyle = theme.textOnDark;
-			ctx.fillText(String(Math.round(value)), Math.round((x + w * 0.5) * hpr), Math.round((y0 + h * 0.5) * vpr));
+		if (drawText && h * vpr >= 13) {
+			const fontCss = scaleMonoFontAtPx(theme.numberFont, fontPxCss, vpr);
+			ctx.font = fontCss;
+			const text = fitNumberText(ctx, this._textMeasure, fontCss, value, w0);
+			if (text !== '') {
+				ctx.textAlign = 'center';
+				ctx.textBaseline = 'middle';
+				ctx.fillStyle = theme.textOnDark;
+				ctx.fillText(text, Math.round((x + w * 0.5) * hpr), Math.round((y0 + h * 0.5) * vpr));
+			}
 		}
 		ctx.restore();
 	}
@@ -953,28 +914,35 @@ export class GenericFootprintRenderer implements ICustomSeriesPaneRenderer {
 		y0: number;
 		w: number;
 		h: number;
-		numerator: number;
-		denominator: number;
+		numerator: number | undefined;
+		denominator: number | undefined;
 		fontPxCss: number;
+		drawText: boolean;
 	}): void {
-		const { ctx, hpr, vpr, theme, x, y0, w, h, numerator, denominator, fontPxCss } = args;
+		const { ctx, hpr, vpr, theme, x, y0, w, h, numerator, denominator, fontPxCss, drawText } = args;
+		if (!drawText || numerator === undefined || denominator === undefined) {
+			return;
+		}
 		const text = formatRatio(numerator, denominator);
-		const r =
-			denominator !== 0 && Number.isFinite(numerator) && Number.isFinite(denominator)
-				? numerator / denominator
-				: 0;
+		const r = denominator !== 0 ? numerator / denominator : 0;
 		ctx.save();
-		ctx.font = scaleMonoFontAtPx(theme.numberFont, fontPxCss, vpr);
+		const fontCss = scaleMonoFontAtPx(theme.numberFont, fontPxCss, vpr);
+		ctx.font = fontCss;
+		const fitted = fitText(ctx, this._textMeasure, fontCss, text, w * hpr);
+		if (fitted === '') {
+			ctx.restore();
+			return;
+		}
 		ctx.textAlign = 'center';
 		ctx.textBaseline = 'middle';
 		if (r < 0) {
-			ctx.fillStyle = '#ef9a9a';
+			ctx.fillStyle = theme.ratioNegative ?? theme.numberNegative;
 		} else if (r > 0) {
-			ctx.fillStyle = '#a5d6a7';
+			ctx.fillStyle = theme.ratioPositive ?? theme.numberPositive;
 		} else {
 			ctx.fillStyle = theme.textPrimary;
 		}
-		ctx.fillText(text, Math.round((x + w * 0.5) * hpr), Math.round((y0 + h * 0.5) * vpr));
+		ctx.fillText(fitted, Math.round((x + w * 0.5) * hpr), Math.round((y0 + h * 0.5) * vpr));
 		ctx.restore();
 	}
 

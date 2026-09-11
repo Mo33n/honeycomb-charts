@@ -1,4 +1,4 @@
-export type { EnrichedCandle, FootprintLevelRow } from './schema/types.js';
+export type { EnrichedCandle, FootprintLevelRow, FootprintDataIssue } from './schema/types.js';
 
 export type { FootprintReplayDomain } from './replay/footprint-replay-data.js';
 export {
@@ -7,8 +7,9 @@ export {
 	filterEnrichedCandlesAtOrBeforePlayhead,
 	assertFootprintReplayHasNoFutureBars,
 } from './replay/footprint-replay-data.js';
-export { sanitizeEnrichedCandle, MAX_LEVELS_PER_BAR } from './schema/sanitize.js';
+export { sanitizeEnrichedCandle, normalizeEnrichedCandle, MAX_LEVELS_PER_BAR, inferPriceStep, mergeLevelsToStep } from './schema/sanitize.js';
 export { findLevelIndexByPrice, pricesEqual } from './schema/price-level-match.js';
+export { timesEqual } from './schema/time-equal.js';
 export type { SanitizeFootprintResult, SanitizeFootprintOptions } from './schema/sanitize.js';
 
 export type {
@@ -32,6 +33,7 @@ export {
 } from './options/footprint-series-options.js';
 
 export { HoneycombSeries } from './series/footprint-series.js';
+export type { HoneycombSeriesCallbacks } from './series/footprint-series.js';
 
 export type {
 	GenericFootprintBarSummaryLine,
@@ -64,7 +66,12 @@ export type { FootprintColumnCssSlot } from './layout/footprint-column-css-slots
 
 export { FootprintRenderer, setFootprintCorrectionFlashClockForTests } from './render/footprint-renderer.js';
 export type { FootprintHitCell } from './render/footprint-renderer.js';
-export { formatNumberCellText } from './render/format-cell-text.js';
+export { formatNumberCellText, numberCellTextCandidates } from './render/format-cell-text.js';
+export { fitNumberText, fitText } from './render/text-fit.js';
+export { BarDerived, BarDerivedCache } from './render/bar-derived.js';
+export { resolveLodTier, resolveLodTierPolicy, defaultLodTierPolicy } from './render/lod-tier.js';
+export type { LodTier, LodTierPolicy } from './render/lod-tier.js';
+export { HitIndex } from './render/hit-index.js';
 export {
 	footprintCellRawFontPxFromHeight,
 	shouldDrawFootprintNumberGlyph,
@@ -107,7 +114,10 @@ export type {
 	FootprintRuleParseErrorCode,
 } from './rules/column-color-rules.js';
 
-export type { FootprintTickLike, FootprintBarKeyFn } from './pipeline/footprint-tick.js';
+export type { FootprintTickLike, FootprintBarKeyFn, FootprintTradeSide } from './pipeline/footprint-tick.js';
+export { isValidFootprintTick, isBuyOrAskSide, isSellOrBidSide } from './pipeline/footprint-tick.js';
+export { aggregateTicksToLevels, aggregateTicksToCandle } from './pipeline/footprint-aggregator.js';
+export type { FootprintAggregatorOptions, AggregateTicksResult, AggregateBarInput } from './pipeline/footprint-aggregator.js';
 export type { IFootprintDataAdapter } from './pipeline/footprint-adapter-contract.js';
 export { NoopFootprintDataAdapter } from './pipeline/footprint-adapter-contract.js';
 export { FootprintDataAdapter, defaultFootprintBarKeySeconds } from './pipeline/footprint-data-adapter.js';

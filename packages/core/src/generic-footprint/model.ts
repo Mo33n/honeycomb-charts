@@ -174,6 +174,15 @@ export interface GenericFootprintTheme {
 	readonly candleBullStroke: string;
 	readonly candleBearStroke: string;
 	readonly pocBorder: string;
+	/** Ratio-slot text colors by sign (default to `numberPositive` / `numberNegative`). */
+	readonly ratioPositive?: string;
+	readonly ratioNegative?: string;
+	/** Thin vertical divider between the candle lane and slot area. */
+	readonly columnDivider?: string;
+	/** Heatmap base colors (`sequential` uses `heatmapBase`; `diverging` uses positive/negative). */
+	readonly heatmapBase?: string;
+	readonly heatmapPositive?: string;
+	readonly heatmapNegative?: string;
 }
 
 export const defaultGenericFootprintTheme: GenericFootprintTheme = {
@@ -204,13 +213,21 @@ export const defaultGenericFootprintTheme: GenericFootprintTheme = {
 	candleBullStroke: 'rgba(120, 220, 190, 0.45)',
 	candleBearStroke: 'rgba(255, 160, 160, 0.45)',
 	pocBorder: '#ffb74d',
+	ratioPositive: '#a5d6a7',
+	ratioNegative: '#ef9a9a',
+	columnDivider: 'rgba(255, 255, 255, 0.08)',
+	heatmapBase: 'rgb(66, 165, 245)',
+	heatmapPositive: 'rgb(102, 187, 106)',
+	heatmapNegative: 'rgb(239, 83, 80)',
 };
 
 export function validateGenericFootprintColumnOverlays(
 	slots: readonly GenericFootprintSlot[],
 	columnOverlays: readonly (readonly GenericCellOverlay[])[] | undefined
 ): void {
-	if (columnOverlays === undefined) {
+	// `undefined` and `[]` both mean "no overlays" — an empty array is how a full-options
+	// `applyOptions` layout swap clears a previous layout's overlays (LWC merge skips `undefined`).
+	if (columnOverlays === undefined || columnOverlays.length === 0) {
 		return;
 	}
 	if (columnOverlays.length !== slots.length) {
