@@ -19,3 +19,4 @@ SampleData.json
 .env
 .env.*
 !.env.example
+docs
